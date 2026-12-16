@@ -21,19 +21,25 @@ A holographic desktop AI companion and Omarchy shell plugin for **Omarchy / Hypr
 
 ## Install as an Omarchy Plugin
 
-Install directly through the Omarchy plugin CLI:
+This branch is for testing. The original Marketplace installation and this fork share a plugin ID. Keep them separate. From a clean checkout of the security-hardening branch, use the following commands to test the installer without starting Jarvis, editing desktop configuration or downloading voice files.
 
 ```bash
-omarchy plugin add https://github.com/Shlekka/omarchy-jarvis.git --enable
+bash bin/setup --no-tts --no-hooks --no-hypr
 ```
 
-Then **click the J.A.R.V.I.S. icon in your Omarchy bar** (or run setup directly):
+This still installs the binary and helpers for your account. Close Jarvis before installation or rollback. For full setup, run `bash bin/setup` instead. Voice setup requires curl and uv. It provisions Python 3.12, installs only hash-locked wheels from `scripts/voice.lock` and checks both Kokoro files against SHA-256 pins, including cached copies. Use Python 3.11 or later for the installer.
+
+### Restore the last setup
 
 ```bash
-~/.config/omarchy/plugins/io.github.shlekka.jarvis/bin/setup --launch
+bash bin/setup --rollback
 ```
 
-`bin/setup` automatically:
+Each rollback undoes one setup that changed managed files. Setup keeps private snapshots under `~/.local/share/jarvis/.install-history` by default. Rollback refuses to overwrite changed files. It swaps whole virtual environments and retains the displaced environment. It does not undo plugin registration, package caches or Python downloads. Use rollback before uninstalling. Purging Jarvis deletes this history. The Arch package path below does not use these protections.
+
+Run `python3 -I tests/test_install.py` for isolated installer regression tests.
+
+Full setup performs these steps.
 1. Builds the Qt6 C++/QML `jarvis` binary (`qt6-base`, `qt6-declarative`, `qt6-wayland`).
 2. Installs `jarvis` to `~/.local/bin/jarvis`, helper scripts to `~/.local/share/jarvis/`, and the app icon.
 3. Provisions the offline British Kokoro-82M TTS environment in `~/.local/share/jarvis/tts-venv` (pass `--no-tts` to skip).
