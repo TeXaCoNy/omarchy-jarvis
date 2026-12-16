@@ -1,4 +1,4 @@
-QT += core gui quick quickcontrols2 network testlib
+QT += core gui quick quickcontrols2 network dbus testlib
 CONFIG += c++17 testcase
 TARGET = jarvis_tests
 TEMPLATE = app
