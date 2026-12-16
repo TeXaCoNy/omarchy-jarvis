@@ -245,6 +245,35 @@ private slots:
         QCOMPARE(reloaded.autoApprove(), true);
     }
 
+    void groupedDesktopPermissions() {
+        QTemporaryDir data, cfg;
+        const QString group = "Jarvis, open Spinbloom, pause music and switch to workspace three.";
+        QCOMPARE(Backend::desktopPlan(group).size(), 3);
+        QVERIFY(Backend::desktopPlan("open Brave and run something else").isEmpty());
+        QVERIFY(Backend::desktopPlan("set volume to 101%").isEmpty());
+        QCOMPARE(Backend::desktopCommand("set volume to 35 percent").last(), QString("35%"));
+        QVERIFY(Backend::desktopCommand("set theme to ../../tmp").isEmpty());
+        {
+            Backend app(data.path(), cfg.path(), true);
+            app.setAutoApprove(true);
+            QVERIFY(!app.instantCategory("Themes"));
+            app.sendPrompt(group);
+            QVERIFY(!app.approvalPending());
+            app.setInstantCategory("Media", false);
+            QSignalSpy prompts(&app, &Backend::approvalRequested);
+            app.sendPrompt(group);
+            QCOMPARE(prompts.count(), 1);
+            QCOMPARE(app.pendingApproval()["localRequest"].toString(), group);
+            app.cancelApproval();
+            QVERIFY(!app.approvalPending());
+            app.sendPrompt("Jarvis, open Brave and run something else");
+            QCOMPARE(app.messages().last().toMap()["meta"].toString(), QString("LOCAL"));
+        }
+        Backend saved(data.path(), cfg.path(), true);
+        QVERIFY(!saved.instantCategory("Media"));
+        QVERIFY(saved.instantCategory("Volume"));
+    }
+
     void acpSpeedModelAndFastCustomizationsDefaultAndPersist() {
         QTemporaryDir dataDir, cfgDir;
         {
