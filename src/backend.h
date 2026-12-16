@@ -104,6 +104,11 @@ public:
     Q_INVOKABLE void setMicEnabled(bool enabled);
     Q_INVOKABLE void toggleVoiceHooks();
     Q_INVOKABLE void toggleAutoApprove();
+    Q_INVOKABLE bool instantCategory(const QString &category) const;
+    Q_INVOKABLE void setInstantCategory(const QString &category, bool enabled);
+    static QStringList desktopPlan(QString request);
+    static QString desktopCategory(const QStringList &command);
+
     Q_INVOKABLE void setAutoApprove(bool enabled);
     Q_INVOKABLE void setAcpModel(const QString &modelId);
     Q_INVOKABLE void cycleAcpModel();
@@ -233,6 +238,7 @@ private:
     bool m_micListening = false;
     bool m_micPaused = false;
     bool m_voiceHooksEnabled = true;
+    QStringList m_confirmCategories = {"Themes"};
     bool m_autoApprove = false;
     QString m_acpModel = "gemini-3.8-flash-low";
     bool m_skipDefaultCustomizations = true;
