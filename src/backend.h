@@ -1,4 +1,6 @@
 #pragma once
+#include <memory>
+#include <QLockFile>
 
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
@@ -247,6 +249,7 @@ private:
     QFileSystemWatcher m_agentWatcher;
     QTimer m_agentDebounce;
 
+    std::unique_ptr<QLockFile> m_hookLock;
     QLocalServer m_hookServer;
     QProcess m_ttsWorker;
     QByteArray m_ttsBuffer;
