@@ -213,6 +213,8 @@ def load_tts_engine() -> tuple[Callable[[str], np.ndarray], int, str]:
 
     if engine_pref in ("auto", "kokoro") and KOKORO_MODEL_PATH.is_file() and KOKORO_VOICES_PATH.is_file():
         try:
+            import onnxruntime
+            onnxruntime.disable_telemetry_events()
             from kokoro_onnx import Kokoro
 
             kokoro = Kokoro(str(KOKORO_MODEL_PATH), str(KOKORO_VOICES_PATH))
