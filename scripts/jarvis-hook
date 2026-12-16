@@ -30,15 +30,20 @@ def main() -> int:
     except json.JSONDecodeError:
         payload = {}
 
+    if not isinstance(payload, dict):
+        payload = {}
+
+    def field(name):
+        value = payload.get(name)
+        return value[:256] if isinstance(value, str) else ""
+
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     msg = {
-        "hookEventName": payload.get("hookEventName", ""),
-        "conversationId": payload.get("conversationId", ""),
-        "toolName": tool_call.get("name", ""),
-        "error": payload.get("error", ""),
-        "terminationReason": payload.get("terminationReason", ""),
-        "cwd": payload.get("cwd", ""),
-        "lastUserInput": str(payload.get("lastUserInput", ""))[:160],
+        "hookEventName": field("hookEventName"),
+        "toolName": str(tool_call.get("name", ""))[:128],
+        "error": "error" if payload.get("error") else "",
+        "terminationReason": field("terminationReason"),
+        "cwd": Path(payload["cwd"]).name[:256] if isinstance(payload.get("cwd"), str) else "",
     }
 
     if SOCKET_PATH.exists():
