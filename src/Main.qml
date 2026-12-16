@@ -594,13 +594,34 @@ ApplicationWindow {
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: backend.toggleAutoApprove()
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                onClicked: function(mouse) {
+                                    if (mouse.button === Qt.RightButton) permissions.open()
+                                    else backend.toggleAutoApprove()
+                                }
+                            }
+                            Menu {
+                                id: permissions
+                                width: 235
+                                MenuItem { text: qsTr("Instant when LOCAL is on"); enabled: false }
+                                Instantiator {
+                                    model: ["Applications", "Media", "Volume", "Workspaces", "Themes"]
+                                    delegate: MenuItem {
+                                        required property string modelData
+                                        text: modelData
+                                        checkable: true
+                                        checked: backend.instantCategory(modelData)
+                                        onTriggered: backend.setInstantCategory(modelData, checked)
+                                    }
+                                    onObjectAdded: function(index, item) { permissions.insertItem(index + 1, item) }
+                                    onObjectRemoved: function(index, item) { permissions.removeItem(item) }
+                                }
                             }
 
                             ToolTip.visible: autoApproveHover.hovered
                             ToolTip.text: backend.autoApprove
-                                ? qsTr("Instant Brave, media and workspace shortcuts. Agent permissions unchanged.")
-                                : qsTr("Confirm each local shortcut by voice or click.")
+                                ? qsTr("Right-click to choose instant actions. Other shortcuts ask once.")
+                                : qsTr("Confirm each routine once. Right-click to choose instant actions.")
                             HoverHandler { id: autoApproveHover }
                         }
 
