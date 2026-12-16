@@ -121,8 +121,8 @@ public:
     static QString readOmarchyDefaultAgent(const QString &path);
     static QString agentDisplayName(const QString &agentId);
     static QString agentShortLabel(const QString &agentId);
-    static QString matchVoiceApprovalOption(const QString &transcript, const QVariantList &options);
-    static QString pickAutoApproveOption(const QVariantList &options);
+    static QString matchVoiceApprovalOption(const QString &transcript, const QVariantList &options, bool local = false);
+    static QStringList desktopCommand(QString text);
     static QString acpModelShortLabel(const QString &modelId);
     QStringList buildAcpArgs() const;
 
@@ -151,6 +151,7 @@ signals:
     void approvalRequested();
 
 private:
+    void runDesktopAction(const QString &request);
     struct SpeechJob {
         int id = 0;
         QString text;
