@@ -1,6 +1,10 @@
 #include "backend.h"
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusReply>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -462,7 +466,7 @@ void Backend::loadSettings() {
     m_alwaysOnTop = obj.value("alwaysOnTop").toBool(false);
     m_muted = obj.value("muted").toBool(false);
     m_voiceHooksEnabled = obj.value("voiceHooksEnabled").toBool(true);
-    m_autoApprove = obj.value("autoApprove").toBool(false);
+    m_autoApprove = obj.value("trustedDesktopActions").toBool(false);
     const QString acpModel = obj.value("acpModel").toString("gemini-3.8-flash-low").trimmed();
     m_acpModel = acpModel;
     m_skipDefaultCustomizations = obj.value("skipDefaultCustomizations").toBool(true);
@@ -492,7 +496,7 @@ void Backend::saveSettings() const {
     obj["alwaysOnTop"] = m_alwaysOnTop;
     obj["muted"] = m_muted;
     obj["voiceHooksEnabled"] = m_voiceHooksEnabled;
-    obj["autoApprove"] = m_autoApprove;
+    obj["trustedDesktopActions"] = m_autoApprove;
     obj["acpModel"] = m_acpModel;
     obj["skipDefaultCustomizations"] = m_skipDefaultCustomizations;
     obj["orbSize"] = m_orbSize;
@@ -817,10 +821,96 @@ void Backend::applyOmarchyAccountEnv(const QString &agentId, QProcessEnvironment
     }
 }
 
+// Only complete, recognized commands can enter this path. Never parse shell text.
+QStringList Backend::desktopCommand(QString text) {
+    text = text.simplified().toLower();
+    text.remove(QRegularExpression(R"(^jarvis,?\s+)"));
+    text.remove(QRegularExpression(R"([.!?]$)"));
+    static const QHash<QString, QStringList> commands = {
+        {"open brave", {"/usr/bin/brave"}},
+        {"launch brave", {"/usr/bin/brave"}},
+        {"play music", {"/usr/bin/playerctl", "play"}},
+        {"resume music", {"/usr/bin/playerctl", "play"}},
+        {"pause music", {"/usr/bin/playerctl", "pause"}},
+        {"next track", {"/usr/bin/playerctl", "next"}},
+        {"previous track", {"/usr/bin/playerctl", "previous"}}
+    };
+    static const QRegularExpression workspace(R"(^(?:switch|go) to workspace (10|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten)$)");
+    const auto match = workspace.match(text);
+    if (match.hasMatch()) {
+        const QStringList words = {"one","two","three","four","five","six","seven","eight","nine","ten"};
+        const int index = words.indexOf(match.captured(1));
+        return {"/usr/bin/hyprctl", "dispatch", "workspace",
+                index < 0 ? match.captured(1) : QString::number(index + 1)};
+    }
+    return commands.value(text);
+}
+
+void Backend::runDesktopAction(const QString &request) {
+    QStringList args = desktopCommand(request);
+    if (args.isEmpty()) return;
+    if (m_headless) { setState("idle"); return; }
+    if (args.first() == "/usr/bin/brave" && !QFileInfo::exists(args.first()))
+        args.first() = "/usr/bin/brave-origin";
+    if (args.first() == "/usr/bin/playerctl" && !QFileInfo::exists(args.first())) {
+        auto bus = QDBusConnection::sessionBus();
+        QStringList players;
+        if (bus.interface()) {
+            const auto names = bus.interface()->registeredServiceNames();
+            if (names.isValid())
+                players = names.value().filter(QRegularExpression("^org[.]mpris[.]MediaPlayer2[.]"));
+        }
+        QString result;
+        if (players.size() == 1) {
+            QString method = args.last();
+            method[0] = method.at(0).toUpper();
+            const auto call = QDBusMessage::createMethodCall(players.first(),
+                "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method);
+            result = bus.send(call) ? "Media command sent." : "Could not send media command.";
+        } else {
+            result = players.isEmpty() ? "No media player available." : "Multiple players open. Keep one active.";
+        }
+        setState("idle");
+        setCaption(result, 3000);
+        appendMessage("assistant", result, "LOCAL");
+        return;
+    }
+    QProcess process;
+    process.setProgram(args.takeFirst());
+    process.setArguments(args);
+    process.setProcessEnvironment(voiceEnvironment());
+    const QString result = process.startDetached() ? "Command sent." : "Unable to start " + process.program();
+    setState("idle");
+    setCaption(result, 3000);
+    appendMessage("assistant", result, "LOCAL");
+}
+
 void Backend::sendPrompt(const QString &prompt) {
     const QString trimmed = prompt.trimmed();
-    if (trimmed.isEmpty() || m_busy)
+    if (trimmed.isEmpty() || m_busy || m_approvalPending)
         return;
+    if (!desktopCommand(trimmed).isEmpty()) {
+        stopSpeaking();
+        appendMessage("user", trimmed);
+        if (m_autoApprove) {
+            runDesktopAction(trimmed);
+            return;
+        }
+        m_pendingApproval = {
+            {"localRequest", trimmed}, {"title", trimmed}, {"kindLabel", "LOCAL"},
+            {"options", QVariantList{
+                QVariantMap{{"optionId","once"},{"kind","allow_once"},{"name","Allow once"}},
+                QVariantMap{{"optionId","deny"},{"kind","reject_once"},{"name","Deny"}}}}
+        };
+        m_approvalPending = true;
+        emit pendingApprovalChanged();
+        emit approvalRequested();
+        setState("approval");
+        setCaption("Say Jarvis approve or Jarvis deny.");
+        speak("Shall I proceed?", "alert");
+        syncMicPauseState();
+        return;
+    }
 
     const QString agentId = effectiveAgent();
     bool installed = false;
@@ -852,11 +942,6 @@ void Backend::sendPrompt(const QString &prompt) {
     QString fullPrompt = trimmed;
     if (m_conversationId.isEmpty()) {
         QString prefix = QString::fromLatin1(kJarvisPersonaPrefix);
-        if (m_autoApprove) {
-            prefix.replace("User request: ",
-                           "Execute the user's requests directly without asking for confirmation or approval.\n\n"
-                           "User request: ");
-        }
         fullPrompt = prefix + trimmed;
     }
 
@@ -869,20 +954,14 @@ void Backend::sendPrompt(const QString &prompt) {
     QStringList args;
     if (agentId == "claude") {
         args << "-p" << fullPrompt << "--output-format" << "stream-json" << "--verbose";
-        if (m_autoApprove)
-            args << "--dangerously-skip-permissions";
         if (!m_conversationId.isEmpty())
             args << "--resume" << m_conversationId;
     } else if (agentId == "codex") {
         if (!m_conversationId.isEmpty()) {
             args << "exec" << "resume" << m_conversationId << "--json";
-            if (m_autoApprove)
-                args << "--dangerously-bypass-approvals-and-sandbox";
             args << fullPrompt;
         } else {
             args << "exec" << "--json";
-            if (m_autoApprove)
-                args << "--dangerously-bypass-approvals-and-sandbox";
             args << fullPrompt;
         }
     } else if (agentId == "opencode" || agentId == "crush") {
@@ -968,8 +1047,6 @@ void Backend::stopAcpProcess() {
 
 QStringList Backend::buildAcpArgs() const {
     QStringList acpArgs = {"acp", "--stdio"};
-    if (m_autoApprove)
-        acpArgs << "--dangerously-skip-permissions";
     if (m_skipDefaultCustomizations)
         acpArgs << "--include-default-customizations=false";
     return acpArgs;
@@ -1118,7 +1195,7 @@ QString Backend::extractApprovalDetail(const QJsonObject &toolCall) {
     return joined;
 }
 
-QString Backend::matchVoiceApprovalOption(const QString &transcript, const QVariantList &options) {
+QString Backend::matchVoiceApprovalOption(const QString &transcript, const QVariantList &options, bool local) {
     const QString lower = transcript.trimmed().toLower();
     if (lower.isEmpty() || options.isEmpty())
         return {};
@@ -1134,39 +1211,11 @@ QString Backend::matchVoiceApprovalOption(const QString &transcript, const QVari
         return {};
     };
 
-    static const QRegularExpression denyRe(R"(\b(deny|denied|reject|no|nope|cancel|stop|decline|don't|do not|negative)\b)");
-    static const QRegularExpression alwaysRe(R"(\b(always|every time|remember)\b)");
-    static const QRegularExpression allowRe(R"(\b(approve|approved|allow|yes|yeah|yep|sure|go ahead|proceed|confirm|ok|okay|grant|affirmative)\b)");
-
-    if (denyRe.match(lower).hasMatch())
-        return findByKind({"reject_once", "reject_always"});
-    if (alwaysRe.match(lower).hasMatch() && (allowRe.match(lower).hasMatch() || lower.contains("always")))
-        return findByKind({"allow_always", "allow_once"});
-    if (allowRe.match(lower).hasMatch())
-        return findByKind({"allow_once", "allow_always"});
-
-    return {};
-}
-
-QString Backend::pickAutoApproveOption(const QVariantList &options) {
-    if (options.isEmpty())
-        return "allow_once";
-
-    for (const char *preferred : {"allow_always", "allow_once"}) {
-        for (const QVariant &v : options) {
-            const QVariantMap m = v.toMap();
-            if (m.value("kind").toString() == QLatin1String(preferred) && !m.value("optionId").toString().isEmpty())
-                return m.value("optionId").toString();
-        }
-    }
-    for (const QVariant &v : options) {
-        const QVariantMap m = v.toMap();
-        const QString kind = m.value("kind").toString();
-        const QString optId = m.value("optionId").toString();
-        if (!optId.isEmpty() && !kind.startsWith("reject"))
-            return optId;
-    }
-    return options.first().toMap().value("optionId").toString();
+    static const QRegularExpression phrase(R"(^jarvis,?\s+(approve|deny|cancel)[.!?]?$)");
+    const auto match = phrase.match(lower);
+    if (!match.hasMatch()) return {};
+    if (!local && match.captured(1) == "approve") return {};
+    return findByKind({match.captured(1) == "approve" ? "allow_once" : "reject_once"});
 }
 
 void Backend::clearPendingApproval() {
@@ -1195,6 +1244,15 @@ void Backend::respondToApproval(const QString &optionId) {
         }
     }
 
+    if (chosenKind.isEmpty()) return;
+    const QString local = m_pendingApproval.value("localRequest").toString();
+    if (!local.isEmpty()) {
+        if (chosenKind != "allow_once") { cancelApproval(); return; }
+        clearPendingApproval();
+        runDesktopAction(local);
+        syncMicPauseState();
+        return;
+    }
     const QJsonValue rpcId = m_pendingApprovalRpcId;
     const QString title = m_pendingApproval.value("title").toString();
     clearPendingApproval();
@@ -1266,6 +1324,11 @@ void Backend::handleAcpLine(const QByteArray &line) {
     // 1. Server -> Client request: session/request_permission
     if (method == "session/request_permission" && hasId) {
         const QJsonObject params = obj.value("params").toObject();
+        if (m_approvalPending) {
+            sendAcpJson({{"jsonrpc","2.0"},{"id",idVal},
+                         {"result",QJsonObject{{"outcome",QJsonObject{{"outcome","cancelled"}}}}}});
+            return;
+        }
         QJsonObject toolCall = params.value("toolCall").toObject();
         const QString callId = toolCall.value("toolCallId").toString();
         if (!callId.isEmpty() && m_acpToolCalls.contains(callId)) {
@@ -1292,32 +1355,17 @@ void Backend::handleAcpLine(const QByteArray &line) {
             QVariantMap entry;
             entry["optionId"] = optId;
             entry["name"] = o.value("name").toString(optId);
-            entry["kind"] = o.value("kind").toString("allow_once");
+            entry["kind"] = o.value("kind").toString();
+            if (entry["kind"] != "allow_once" && entry["kind"] != "reject_once")
+                continue;
+            entry["name"] = entry["kind"] == "allow_once" ? "Allow once" : "Deny";
             optionList.append(entry);
         }
         if (optionList.isEmpty()) {
-            optionList.append(QVariantMap{{"optionId", "allow_once"}, {"name", "Allow"}, {"kind", "allow_once"}});
-            optionList.append(QVariantMap{{"optionId", "reject_once"}, {"name", "Deny"}, {"kind", "reject_once"}});
-        }
-
-        if (m_autoApprove) {
-            const QString chosenOpt = pickAutoApproveOption(optionList);
-            if (!chosenOpt.isEmpty()) {
-                sendAcpJson(QJsonObject{
-                    {"jsonrpc", "2.0"},
-                    {"id", idVal},
-                    {"result",
-                     QJsonObject{
-                         {"outcome", QJsonObject{{"outcome", "selected"}, {"optionId", chosenOpt}}},
-                     }},
-                });
-            }
-            setState("working");
-            setActiveTool(formatToolLabel(title.left(28)));
-            appendMessage("telemetry", detail.isEmpty() ? title : (title + "\n" + detail), "AUTO-APPROVED");
+            sendAcpJson({{"jsonrpc","2.0"},{"id",idVal},
+                         {"result",QJsonObject{{"outcome",QJsonObject{{"outcome","cancelled"}}}}}});
             return;
         }
-
         QVariantMap approval;
         approval["toolCallId"] = callId;
         approval["title"] = title;
@@ -2088,7 +2136,8 @@ void Backend::onMicWorkerOutput() {
             setActiveTool({});
             if (m_approvalPending && !text.isEmpty()) {
                 const QString matchedOption =
-                    matchVoiceApprovalOption(text, m_pendingApproval.value("options").toList());
+                    matchVoiceApprovalOption(text, m_pendingApproval.value("options").toList(),
+                                             m_pendingApproval.contains("localRequest"));
                 if (!matchedOption.isEmpty()) {
                     respondToApproval(matchedOption);
                 } else {
@@ -2127,21 +2176,11 @@ void Backend::setAutoApprove(bool enabled) {
     saveSettings();
     emit autoApproveChanged();
 
-    if (m_autoApprove && m_approvalPending) {
-        const QString chosen = pickAutoApproveOption(m_pendingApproval.value("options").toList());
-        if (!chosen.isEmpty())
-            respondToApproval(chosen);
-    }
-
-    // Restart idle ACP subprocess so the next turn picks up the updated permission flag.
-    if (!m_busy && m_acpProcess.state() != QProcess::NotRunning)
-        stopAcpProcess();
-
     if (!m_headless) {
         const QString msg = m_autoApprove
-                                ? "Full autonomy engaged, sir. No further approvals required."
-                                : "Manual approval safeguards restored, sir.";
-        appendMessage("telemetry", msg, m_autoApprove ? "AUTO-APPROVE ON" : "AUTO-APPROVE OFF");
+                                ? "Desktop shortcuts enabled."
+                                : "Desktop shortcuts require confirmation.";
+        appendMessage("telemetry", msg, m_autoApprove ? "SHORTCUTS ON" : "SHORTCUTS OFF");
         speak(msg, "listen");
     }
 }
