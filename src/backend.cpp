@@ -466,6 +466,8 @@ void Backend::loadSettings() {
     m_alwaysOnTop = obj.value("alwaysOnTop").toBool(false);
     m_muted = obj.value("muted").toBool(false);
     m_voiceHooksEnabled = obj.value("voiceHooksEnabled").toBool(true);
+    if (obj.value("confirmCategories").isArray())
+        m_confirmCategories = obj.value("confirmCategories").toVariant().toStringList();
     m_autoApprove = obj.value("trustedDesktopActions").toBool(false);
     const QString acpModel = obj.value("acpModel").toString("gemini-3.8-flash-low").trimmed();
     m_acpModel = acpModel;
@@ -496,6 +498,7 @@ void Backend::saveSettings() const {
     obj["alwaysOnTop"] = m_alwaysOnTop;
     obj["muted"] = m_muted;
     obj["voiceHooksEnabled"] = m_voiceHooksEnabled;
+    obj["confirmCategories"] = QJsonArray::fromStringList(m_confirmCategories);
     obj["trustedDesktopActions"] = m_autoApprove;
     obj["acpModel"] = m_acpModel;
     obj["skipDefaultCustomizations"] = m_skipDefaultCustomizations;
@@ -822,11 +825,58 @@ void Backend::applyOmarchyAccountEnv(const QString &agentId, QProcessEnvironment
 }
 
 // Only complete, recognized commands can enter this path. Never parse shell text.
+bool Backend::instantCategory(const QString &category) const {
+    return !m_confirmCategories.contains(category);
+}
+
+void Backend::setInstantCategory(const QString &category, bool enabled) {
+    if (instantCategory(category) == enabled) return;
+    if (enabled) m_confirmCategories.removeAll(category);
+    else m_confirmCategories.append(category);
+    saveSettings();
+}
+
+QString Backend::desktopCategory(const QStringList &cmd) {
+    const QString program = cmd.value(0);
+    if (program == "/usr/bin/wpctl") return "Volume";
+    if (program == "/usr/bin/playerctl") return "Media";
+    if (program == "/usr/bin/hyprctl") return "Workspaces";
+    if (program == "/usr/bin/omarchy-theme-set") return "Themes";
+    return "Applications";
+}
+
+static QStringList splitRoutine(QString request) {
+    request = request.simplified().toLower();
+    request.remove(QRegularExpression(R"(^jarvis,?\s+)"));
+    request.remove(QRegularExpression(R"([.!?]$)"));
+    const auto parts = request.split(QRegularExpression(R"(,\s*(?:and (?:then )?|then )?|\s+(?:and then|and|then)\s+)"));
+    return parts;
+}
+
+QStringList Backend::desktopPlan(QString request) {
+    const auto parts = splitRoutine(request);
+    if (parts.size() > 6) return {};
+    for (const auto &part : parts)
+        if (desktopCommand(part).isEmpty()) return {};
+    return parts;
+}
+
 QStringList Backend::desktopCommand(QString text) {
     text = text.simplified().toLower();
     text.remove(QRegularExpression(R"(^jarvis,?\s+)"));
     text.remove(QRegularExpression(R"([.!?]$)"));
     static const QHash<QString, QStringList> commands = {
+        {"open telegram", {"/usr/bin/Telegram"}},
+        {"open thunderbird", {"/usr/bin/thunderbird"}},
+        {"open discord", {"/usr/bin/omarchy-launch-webapp","https://discord.com/channels/@me"}},
+        {"open inoreader", {"/usr/bin/omarchy-launch-webapp","https://inoreader.com"}},
+        {"open reddit", {"/usr/bin/omarchy-launch-webapp","https://reddit.com"}},
+        {"open youtube", {"/usr/bin/omarchy-launch-webapp","https://youtube.com/"}},
+        {"open my social workspace", {"/usr/bin/hyprctl","dispatch","workspace","4"}},
+        {"volume up", {"/usr/bin/wpctl","set-volume","-l","1.0","@DEFAULT_AUDIO_SINK@","5%+"}},
+        {"volume down", {"/usr/bin/wpctl","set-volume","@DEFAULT_AUDIO_SINK@","5%-"}},
+        {"mute audio", {"/usr/bin/wpctl","set-mute","@DEFAULT_AUDIO_SINK@","1"}},
+        {"unmute audio", {"/usr/bin/wpctl","set-mute","@DEFAULT_AUDIO_SINK@","0"}},
         {"open brave", {"/usr/bin/brave"}},
         {"launch brave", {"/usr/bin/brave"}},
         {"play music", {"/usr/bin/playerctl", "play"}},
@@ -835,6 +885,23 @@ QStringList Backend::desktopCommand(QString text) {
         {"next track", {"/usr/bin/playerctl", "next"}},
         {"previous track", {"/usr/bin/playerctl", "previous"}}
     };
+    text.replace(QRegularExpression("^launch "), "open ");
+    if (text == "open spinbloom" || text == "open spin bloom" || text == "open spinbloom desktop")
+        return {QDir::homePath() + "/Documents/Spinbloom/desktop/target/release/spinbloom"};
+    static const QRegularExpression volume(R"(^set (?:the )?volume to (100|[0-9]{1,2})(?:%| percent)?$)");
+    const auto level = volume.match(text);
+    if (level.hasMatch())
+        return {"/usr/bin/wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", level.captured(1) + "%"};
+    static const QRegularExpression theme(R"(^(?:set|change|switch) (?:my |the )?theme to ([a-z0-9][a-z0-9 -]{0,63})$)");
+    auto style = theme.match(text);
+    if (style.hasMatch()) {
+        const QString name = style.captured(1).replace(' ', '-');
+        for (const auto &root : QStringList{QDir::homePath()+"/.config/omarchy/themes", "/usr/share/omarchy/themes"}) {
+            const QFileInfo dir(root + "/" + name);
+            if (dir.isDir() && !dir.isSymLink()) return {"/usr/bin/omarchy-theme-set",name};
+        }
+        return {};
+    }
     static const QRegularExpression workspace(R"(^(?:switch|go) to workspace (10|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten)$)");
     const auto match = workspace.match(text);
     if (match.hasMatch()) {
@@ -889,15 +956,19 @@ void Backend::sendPrompt(const QString &prompt) {
     const QString trimmed = prompt.trimmed();
     if (trimmed.isEmpty() || m_busy || m_approvalPending)
         return;
-    if (!desktopCommand(trimmed).isEmpty()) {
+    const auto plan = desktopPlan(trimmed);
+    if (!plan.isEmpty()) {
         stopSpeaking();
         appendMessage("user", trimmed);
-        if (m_autoApprove) {
-            runDesktopAction(trimmed);
+        bool instant = m_autoApprove;
+        for (const auto &step : plan)
+            instant &= instantCategory(desktopCategory(desktopCommand(step)));
+        if (instant) {
+            for (const auto &step : plan) runDesktopAction(step);
             return;
         }
         m_pendingApproval = {
-            {"localRequest", trimmed}, {"title", trimmed}, {"kindLabel", "LOCAL"},
+            {"localRequest", trimmed}, {"title", trimmed}, {"detail", plan.join(" • ")}, {"kindLabel", "LOCAL"},
             {"options", QVariantList{
                 QVariantMap{{"optionId","once"},{"kind","allow_once"},{"name","Allow once"}},
                 QVariantMap{{"optionId","deny"},{"kind","reject_once"},{"name","Deny"}}}}
@@ -912,6 +983,14 @@ void Backend::sendPrompt(const QString &prompt) {
         return;
     }
 
+    // Never delegate a partially recognized desktop routine to an unrestricted parser.
+    for (const auto &part : splitRoutine(trimmed)) {
+        if (desktopCommand(part).isEmpty() &&
+            !part.contains(QRegularExpression(R"(^(?:(?:set|change|switch) (?:my |the )?theme to |set (?:the )?volume to |(?:go|switch) to workspace ))")))
+            continue;
+        appendMessage("assistant", "Check the shortcut or installed theme name. No actions taken.", "LOCAL");
+        return;
+    }
     const QString agentId = effectiveAgent();
     bool installed = false;
     const QString exe = resolveAgentExecutable(agentId, &installed);
@@ -1249,7 +1328,7 @@ void Backend::respondToApproval(const QString &optionId) {
     if (!local.isEmpty()) {
         if (chosenKind != "allow_once") { cancelApproval(); return; }
         clearPendingApproval();
-        runDesktopAction(local);
+        for (const auto &step : desktopPlan(local)) runDesktopAction(step);
         syncMicPauseState();
         return;
     }
