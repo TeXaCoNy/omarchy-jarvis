@@ -2,11 +2,9 @@
 set -euo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/jarvis"
-VOICES_DIR="$DATA_DIR/voices"
-VENV_DIR="$DATA_DIR/tts-venv"
-BIN_DIR="$HOME/.local/bin"
-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+if [[ $# == 1 && $1 == --rollback ]]; then
+  exec python3 -I "$ROOT/scripts/install.py" --rollback
+fi
 
 INSTALL_TTS=1
 INSTALL_HYPR=1
@@ -23,6 +21,8 @@ while (( $# > 0 )); do
       cat <<USAGE
 Usage: $(basename "$0") [--no-tts] [--no-hypr] [--no-hooks] [--launch]
 
+Use --rollback alone to restore the last managed installation after closing Jarvis.
+Voice setup requires uv, curl and Python 3.12 (uv may provision it).
 Builds J.A.R.V.I.S., installs the binary and helper scripts, provisions the
 offline British Kokoro-82M TTS environment, and configures Hyprland window
 rules plus Antigravity live companion hooks.
@@ -38,7 +38,7 @@ done
 
 echo "==> Checking build dependencies..."
 missing=()
-for cmd in qmake6 make g++; do
+for cmd in qmake6 make g++ python3; do
   command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 if (( ${#missing[@]} > 0 )); then
@@ -51,133 +51,7 @@ fi
 echo "==> Building J.A.R.V.I.S. binary..."
 "$ROOT/bin/build"
 
-echo "==> Installing binary, scripts, and icon..."
-install -Dm755 "$ROOT/build/jarvis" "$BIN_DIR/jarvis"
-install -Dm755 "$ROOT/scripts/tts_worker.py" "$DATA_DIR/tts_worker.py"
-install -Dm755 "$ROOT/scripts/mic_worker.py" "$DATA_DIR/mic_worker.py"
-install -Dm755 "$ROOT/scripts/jarvis-hook" "$DATA_DIR/jarvis-hook"
-install -Dm644 "$ROOT/pkgbuild/jarvis.svg" "$ICON_DIR/jarvis.svg"
-mkdir -p "$DATA_DIR/sounds" "$VOICES_DIR"
-
-if (( INSTALL_TTS )); then
-  echo "==> Setting up offline British TTS environment..."
-  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-    if command -v uv >/dev/null 2>&1; then
-      uv venv --python 3.12 "$VENV_DIR" || uv venv "$VENV_DIR"
-    else
-      python3 -m venv "$VENV_DIR"
-    fi
-  fi
-
-  if ! "$VENV_DIR/bin/python" -c "import kokoro_onnx, numpy" >/dev/null 2>&1; then
-    if command -v uv >/dev/null 2>&1; then
-      uv pip install --python "$VENV_DIR/bin/python" kokoro-onnx numpy
-    else
-      "$VENV_DIR/bin/pip" install --upgrade kokoro-onnx numpy
-    fi
-  fi
-
-  KOKORO_BASE="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
-  if [[ ! -f "$VOICES_DIR/kokoro-v1.0.onnx" ]]; then
-    echo "    Downloading kokoro-v1.0.onnx (~310 MB)..."
-    curl -fL --retry 3 -o "$VOICES_DIR/kokoro-v1.0.onnx.part" "$KOKORO_BASE/kokoro-v1.0.onnx"
-    mv -f "$VOICES_DIR/kokoro-v1.0.onnx.part" "$VOICES_DIR/kokoro-v1.0.onnx"
-  fi
-  if [[ ! -f "$VOICES_DIR/voices-v1.0.bin" ]]; then
-    echo "    Downloading voices-v1.0.bin (~27 MB)..."
-    curl -fL --retry 3 -o "$VOICES_DIR/voices-v1.0.bin.part" "$KOKORO_BASE/voices-v1.0.bin"
-    mv -f "$VOICES_DIR/voices-v1.0.bin.part" "$VOICES_DIR/voices-v1.0.bin"
-  fi
-fi
-
-if (( INSTALL_HYPR )); then
-  HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
-  if [[ -f "$HYPR_LUA" ]] && ! grep -q '\^jarvis\$' "$HYPR_LUA"; then
-    echo "==> Adding frameless floating Hyprland window rule to $HYPR_LUA..."
-    cp "$HYPR_LUA" "$HYPR_LUA.bak.jarvis.$(date +%s)"
-    python3 - "$HYPR_LUA" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-text = p.read_text(encoding="utf-8")
-rule = (
-    "\n-- J.A.R.V.I.S. desktop character: frameless transparent floating overlay.\n"
-    'o.window({ class = "^jarvis$" }, {\n'
-    "  float = true,\n"
-    "  border_size = 0,\n"
-    "  no_shadow = true,\n"
-    "  no_blur = true,\n"
-    "})\n"
-)
-marker = "finish_keybinding_edits()"
-if marker in text:
-    text = text.replace(marker, rule.lstrip("\n") + "\n" + marker, 1)
-else:
-    text = text.rstrip() + "\n" + rule
-p.write_text(text, encoding="utf-8")
-PY
-    if command -v hyprctl >/dev/null 2>&1; then
-      hyprctl reload >/dev/null 2>&1 || true
-    fi
-  fi
-fi
-
-if (( INSTALL_HOOKS )); then
-  GEMINI_CFG="$HOME/.gemini/config"
-  if [[ -d "$GEMINI_CFG" ]]; then
-    HOOKS_FILE="$GEMINI_CFG/hooks.json"
-    echo "==> Ensuring Antigravity live companion hooks in $HOOKS_FILE..."
-    python3 - "$HOOKS_FILE" <<'PY'
-import json, os, pathlib, shutil, sys, tempfile
-p = pathlib.Path(sys.argv[1])
-data = {}
-existed = p.is_file()
-if existed:
-    raw = p.read_text(encoding="utf-8")
-    if raw.strip():
-        try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            print(
-                f"Warning: {p} contains invalid JSON ({exc}); leaving it untouched.",
-                file=sys.stderr,
-            )
-            sys.exit(0)
-        if not isinstance(loaded, dict):
-            print(
-                f"Warning: {p} must contain a JSON object; leaving it untouched.",
-                file=sys.stderr,
-            )
-            sys.exit(0)
-        data = loaded
-if "jarvis-companion" not in data:
-    if existed:
-        backup = p.with_name(p.name + ".bak")
-        shutil.copy2(p, backup)
-    hook_cmd = "~/.local/share/jarvis/jarvis-hook"
-    data["jarvis-companion"] = {
-        "enabled": True,
-        "SessionStart": [{"type": "command", "command": hook_cmd, "timeout": 2}],
-        "PreInvocation": [{"type": "command", "command": hook_cmd, "timeout": 2}],
-        "PostToolUse": [
-            {
-                "matcher": "*",
-                "hooks": [{"type": "command", "command": hook_cmd, "timeout": 2}],
-            }
-        ],
-        "Stop": [{"type": "command", "command": hook_cmd, "timeout": 2}],
-    }
-    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=".hooks.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp_name, p)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-PY
-  fi
-fi
+python3 -I "$ROOT/scripts/install.py" "$INSTALL_TTS" "$INSTALL_HYPR" "$INSTALL_HOOKS"
 
 echo "==> J.A.R.V.I.S. setup complete."
 
