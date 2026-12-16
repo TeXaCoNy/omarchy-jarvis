@@ -585,7 +585,7 @@ ApplicationWindow {
                             Text {
                                 id: autoApproveText
                                 anchors.centerIn: parent
-                                text: backend.autoApprove ? qsTr("AUTO: ON") : qsTr("AUTO: OFF")
+                                text: backend.autoApprove ? qsTr("LOCAL: ON") : qsTr("LOCAL: OFF")
                                 color: backend.autoApprove ? "#FCD34D" : "#94A3B8"
                                 font.pixelSize: 10
                                 font.bold: true
@@ -599,8 +599,8 @@ ApplicationWindow {
 
                             ToolTip.visible: autoApproveHover.hovered
                             ToolTip.text: backend.autoApprove
-                                ? qsTr("Auto-approve: ON — executing actions without asking for approval")
-                                : qsTr("Auto-approve: OFF — will ask for approval before running actions")
+                                ? qsTr("Instant Brave, media and workspace shortcuts. Agent permissions unchanged.")
+                                : qsTr("Confirm each local shortcut by voice or click.")
                             HoverHandler { id: autoApproveHover }
                         }
 
@@ -821,7 +821,7 @@ ApplicationWindow {
 
                                 Text {
                                     visible: backend.micEnabled
-                                    text: qsTr("Say \"approve\" or \"deny\"")
+                                    text: backend.pendingApproval.localRequest ? qsTr("Jarvis, approve / deny") : qsTr("Click to allow • Jarvis, deny")
                                     color: "#94A3B8"
                                     font.pixelSize: 10
                                 }
