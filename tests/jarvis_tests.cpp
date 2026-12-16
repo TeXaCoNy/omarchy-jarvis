@@ -182,10 +182,10 @@ private slots:
         QVERIFY(backend.pendingApproval().value("detail").toString().contains("outside sandbox"));
 
         const QVariantList opts = backend.pendingApproval().value("options").toList();
-        QCOMPARE(opts.size(), 3);
-        QCOMPARE(Backend::matchVoiceApprovalOption("Yes, approve that", opts), QString("opt_once"));
-        QCOMPARE(Backend::matchVoiceApprovalOption("Always allow it", opts), QString("opt_always"));
-        QCOMPARE(Backend::matchVoiceApprovalOption("No, deny it", opts), QString("opt_deny"));
+        QCOMPARE(opts.size(), 2);
+        QCOMPARE(Backend::matchVoiceApprovalOption("Jarvis, approve.", opts), QString());
+        QCOMPARE(Backend::matchVoiceApprovalOption("Always allow it", opts), QString());
+        QCOMPARE(Backend::matchVoiceApprovalOption("Jarvis deny", opts), QString("opt_deny"));
 
         backend.respondToApproval("opt_once");
         QCOMPARE(backend.approvalPending(), false);
@@ -198,7 +198,7 @@ private slots:
         QCOMPARE(backend.messages().last().toMap().value("text").toString(), QString("Operation complete, sir."));
     }
 
-    void autoApproveDefaultsOffAndOptInBypassesApprovalPrompt() {
+    void localShortcutsNeverBypassAgentApproval() {
         QTemporaryDir dataDir, cfgDir;
         {
             Backend backend(dataDir.path(), cfgDir.path(), /*headless=*/true);
@@ -207,7 +207,7 @@ private slots:
 
             backend.setAutoApprove(true);
             QCOMPARE(backend.autoApprove(), true);
-            QVERIFY(backend.buildAcpArgs().contains("--dangerously-skip-permissions"));
+            QVERIFY(!backend.buildAcpArgs().contains("--dangerously-skip-permissions"));
 
             QSignalSpy reqSpy(&backend, &Backend::approvalRequested);
 
@@ -217,18 +217,28 @@ private slots:
             backend.handleAcpLine(
                 R"({"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_auto"},"options":[{"optionId":"opt_once","name":"Allow once","kind":"allow_once"},{"optionId":"opt_always","name":"Always allow","kind":"allow_always"},{"optionId":"opt_deny","name":"Deny","kind":"reject_once"}]}})");
 
-            QCOMPARE(reqSpy.count(), 0);
-            QCOMPARE(backend.approvalPending(), false);
-            QCOMPARE(backend.state(), QString("working"));
-            QVERIFY(!backend.messages().isEmpty());
-            QCOMPARE(backend.messages().last().toMap().value("meta").toString(), QString("AUTO-APPROVED"));
-
-            const QVariantList opts = {
-                QVariantMap{{"optionId", "opt_deny"}, {"kind", "reject_once"}},
-                QVariantMap{{"optionId", "opt_once"}, {"kind", "allow_once"}},
-                QVariantMap{{"optionId", "opt_always"}, {"kind", "allow_always"}},
-            };
-            QCOMPARE(Backend::pickAutoApproveOption(opts), QString("opt_always"));
+            QCOMPARE(reqSpy.count(), 1);
+            QVERIFY(backend.approvalPending());
+            backend.setAutoApprove(false);
+            backend.setAutoApprove(true);
+            QVERIFY(backend.approvalPending());
+            backend.respondToApproval("opt_always");
+            QVERIFY(backend.approvalPending());
+            backend.cancelApproval();
+            backend.setAutoApprove(false);
+            backend.sendPrompt("Jarvis, pause music.");
+            QVERIFY(backend.approvalPending());
+            const auto options = backend.pendingApproval()["options"].toList();
+            QVERIFY(Backend::matchVoiceApprovalOption("yeah", options).isEmpty());
+            QCOMPARE(Backend::matchVoiceApprovalOption("Jarvis approve", options, true), QString("once"));
+            backend.respondToApproval("once");
+            QVERIFY(!backend.approvalPending());
+            backend.setAutoApprove(true);
+            backend.sendPrompt("open brave");
+            QVERIFY(!backend.approvalPending());
+            QCOMPARE(Backend::desktopCommand("Jarvis, switch to workspace three.").last(), QString("3"));
+            QVERIFY(Backend::desktopCommand("open brave and delete files").isEmpty());
+            QVERIFY(Backend::desktopCommand("switch to workspace 11").isEmpty());
         }
 
         Backend reloaded(dataDir.path(), cfgDir.path(), /*headless=*/true);
