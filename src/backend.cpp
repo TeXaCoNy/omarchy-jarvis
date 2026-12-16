@@ -4,6 +4,8 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
+#include <unistd.h>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -473,6 +475,18 @@ void Backend::loadSettings() {
         m_selectedAgent = agent;
 }
 
+// Voice helpers do not need agent credentials or access to the SSH agent.
+static QProcessEnvironment voiceEnvironment() {
+    auto env = QProcessEnvironment::systemEnvironment();
+    static const QRegularExpression secret(
+        "(^|_)(KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS|SSH_AUTH_SOCK|AUTHORIZATION)($|_)",
+        QRegularExpression::CaseInsensitiveOption);
+    for (const auto &name : env.keys())
+        if (secret.match(name).hasMatch())
+            env.remove(name);
+    return env;
+}
+
 void Backend::saveSettings() const {
     QJsonObject obj;
     obj["alwaysOnTop"] = m_alwaysOnTop;
@@ -486,18 +500,25 @@ void Backend::saveSettings() const {
     obj["selectedAgent"] = m_selectedAgent;
 
     const QString path = m_configDir + "/settings.json";
-    const QString tmp = path + ".tmp";
-    QFile file(tmp);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-        file.close();
-        QFile::remove(path);
-        QFile::rename(tmp, path);
-    }
+    QSaveFile file(path);
+    const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    if (!file.open(QIODevice::WriteOnly) ||
+        !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
+        file.write(data) != data.size() || !file.commit())
+        qWarning("Jarvis could not save settings");
 }
 
 void Backend::startHookServer() {
     const QString sockPath = m_dataDir + "/jarvis.sock";
+    const QFileInfo dir(m_dataDir);
+    if (!dir.isDir() || dir.isSymLink() || dir.ownerId() != geteuid() ||
+        (dir.permissions() & (QFileDevice::WriteGroup | QFileDevice::WriteOther)))
+        return;
+    if (m_hookServer.isListening()) return;
+    m_hookLock = std::make_unique<QLockFile>(sockPath + ".lock");
+    if (!m_hookLock->tryLock(0))
+        return;
+    m_hookServer.setSocketOptions(QLocalServer::UserAccessOption);
     QLocalServer::removeServer(sockPath);
     if (m_hookServer.listen(sockPath)) {
         connect(&m_hookServer, &QLocalServer::newConnection, this, &Backend::onHookConnection);
@@ -622,6 +643,7 @@ void Backend::startTtsWorker() {
     if (!QFileInfo::exists(py) || script.isEmpty())
         return;
 
+    m_ttsWorker.setProcessEnvironment(voiceEnvironment());
     m_ttsWorker.start(py, {script});
 }
 
@@ -738,6 +760,7 @@ void Backend::playNextAudio() {
     syncMicPauseState();
     m_audioClock.restart();
     m_audioTickTimer.start();
+    m_audioPlayer.setProcessEnvironment(voiceEnvironment());
     m_audioPlayer.start(player, {m_currentAudio.wavPath});
 }
 
@@ -1970,6 +1993,7 @@ void Backend::startMicWorker() {
 
     m_micBuffer.clear();
     m_micPaused = false;
+    m_micWorker.setProcessEnvironment(voiceEnvironment());
     m_micWorker.start(py, {script});
 }
 
